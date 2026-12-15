@@ -15,7 +15,7 @@ Capture / Bridge  →  session + PNGs  →  render / export ZIP
 | Mode | When to use | How |
 |------|-------------|-----|
 | **Headless** | CI, fast ZIP, agent-only | Capture → validate → `glint_render` / `glint_export` |
-| **Copilot** | User watches the agent polish | User opens Studio → **Allow agent** → `glint_editor_*` on their board code |
+| **Copilot** | User watches the agent polish | User opens Studio → **Allow agent** → `glint_editor_*` auto-targets their tab (local bridge) |
 | **Manual** | Human polish | Glint Studio in the browser (no MCP required) |
 
 ## Install
@@ -45,7 +45,7 @@ Point MCP at sibling checkouts of [Glint-Capture](https://github.com/GlintShot/G
       "args": ["/ABS/PATH/Glint-MCP/src/index.js"],
       "env": {
         "GLINT_WEB_BASE": "http://127.0.0.1:4173",
-        "GLINT_CDP_URL": "http://127.0.0.1:9222"
+        "GLINT_COPILOT_PORT": "9233"
       }
     }
   }
@@ -58,7 +58,11 @@ Point MCP at sibling checkouts of [Glint-Capture](https://github.com/GlintShot/G
 | `GLINT_BRIDGE_ROOT` | `../Glint-Bridge` | Android / web bridge |
 | `GLINT_WEB_ROOT` | `../Glint-Web` | Headless export |
 | `GLINT_WEB_BASE` | `http://127.0.0.1:4173` | Running Studio preview URL |
-| `GLINT_CDP_URL` | `http://127.0.0.1:9222` | Chrome DevTools for Copilot |
+| `GLINT_COPILOT_PORT` | `9233` | Copilot bridge base port (tries `9233..9240`; `0` = ephemeral) |
+| `GLINT_COPILOT_ORIGINS` | - | Extra comma-separated allowed WebSocket origins |
+| `GLINT_COPILOT_TIMEOUT_MS` | `180000` | Copilot `dispatch` / `boardPass` timeout |
+| `GLINT_COPILOT_STATE_TIMEOUT_MS` | `15000` | Copilot `state` request timeout |
+| `GLINT_CDP_URL` | `http://127.0.0.1:9222` | Chrome DevTools URL for Copilot CDP fallback |
 | `GLINT_PYTHON` | auto (`python`/`python3`) | Python 3 interpreter for Bridge tools |
 
 ## Tools
@@ -83,20 +87,32 @@ Point MCP at sibling checkouts of [Glint-Capture](https://github.com/GlintShot/G
 
 | Tool | Purpose |
 |------|---------|
-| `glint_editor_list_boards` | List open boards (CDP) |
-| `glint_editor_state` | Read frames / transforms |
-| `glint_editor_dispatch` | One canvas op (cursor telepresence) |
+| `glint_editor_list_boards` | List Allow-agent tabs + resolved target (bridge, else CDP) |
+| `glint_editor_state` | Read frames / texts / transforms from the auto-targeted tab |
+| `glint_editor_dispatch` | One canvas op (cursor telepresence); required arg: `op` |
 | `glint_editor_board_pass` | Walk all frames (shared scale / angle / style) |
 
 ## Copilot (Mode 3)
 
-1. Start Chrome with remote debugging:
-   ```bash
-   google-chrome --remote-debugging-port=9222 --user-data-dir=/tmp/glint-chrome-debug
-   ```
-2. Open **Glint Studio** (Glint-Web), load frames, click **Allow agent**, share the 4-character board code.
-3. Call `glint_editor_dispatch` / `glint_editor_board_pass` with that `pairCode`.
-4. **Never** open a second editor tab - attach to the user’s board only.
+No board code and no Chrome flags needed.
+
+1. Open **Glint Studio** (Glint-Web), load frames, click **Allow agent**. The tab connects
+   automatically to the bridge this MCP server starts on `127.0.0.1`:
+   `ws://127.0.0.1:9233/copilot` (base port `GLINT_COPILOT_PORT`, tries `9233..9240`; protocol v2).
+2. Call `glint_editor_list_boards`, then `glint_editor_state` / `glint_editor_dispatch` /
+   `glint_editor_board_pass`. Tabs **auto-target**: focused+visible → visible/focused → most
+   recent activity (headlines, edits, generation). Users never type a `tabId`.
+3. **Ambiguity is never guessed.** If two same-tier tabs are equally active (within 1.5s),
+   tools return `ambiguous_board` with candidates - ask the user which tab, then pass its
+   `tabId` (optional on all four tools; case-insensitive) to pin it.
+4. **Pause** stops agent ops (page returns `error: 'paused'`); **Close** disconnects the tab
+   (`bye`). If the tab drops mid-request, the call fails with `board_disconnected`; slow tabs
+   fail with `timeout`.
+5. **CDP fallback:** when no bridge tab is connected, the MCP server uses Chrome DevTools
+   instead - start Chrome with `--remote-debugging-port=9222` (or set `GLINT_CDP_URL` / pass
+   `cdpUrl`), open Studio, and Allow agent. It discovers tabs through
+   `window.__GLINT_COPILOT__.getState()`; no title/code matching.
+6. **Never** open a second editor tab - drive the user's connected tab only.
 
 Docs: [Copilot mode](https://glintshot.github.io/Glint-Docs/#/guides/copilot-mode) · [Editor modes](https://glintshot.github.io/Glint-Docs/#/reference/editor-modes)
 
@@ -106,7 +122,9 @@ Docs: [Copilot mode](https://glintshot.github.io/Glint-Docs/#/guides/copilot-mod
 2. Soft-launch Capture targets: follow Capture docs (device presets).
 3. Do not ask users for Capture API keys.
 4. Headless: validate → `glint_export` / `glint_render`.
-5. Copilot: guide **Allow agent** → use `glint_editor_*` on their code.
+5. Copilot: no board code. Ask the user to click **Allow agent** → `glint_editor_*` auto-targets
+   their focused tab. If the target is `ambiguous_board`, ask which tab; never guess or open a
+   second editor tab.
 6. Never fabricate UI tiles for store listings.
 
 ## Ecosystem
