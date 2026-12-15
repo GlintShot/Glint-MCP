@@ -27,6 +27,12 @@ npm install
 npx playwright install chromium
 ```
 
+Run the test suite (no device, CDP or Studio server needed):
+
+```bash
+npm test
+```
+
 Point MCP at sibling checkouts of [Glint-Capture](https://github.com/GlintShot/Glint-Capture), [Glint-Bridge](https://github.com/GlintShot/Glint-Bridge), and [Glint-Web](https://github.com/GlintShot/Glint-Web) (or set the env paths below).
 
 ### Cursor / Claude Code
@@ -53,6 +59,7 @@ Point MCP at sibling checkouts of [Glint-Capture](https://github.com/GlintShot/G
 | `GLINT_WEB_ROOT` | `../Glint-Web` | Headless export |
 | `GLINT_WEB_BASE` | `http://127.0.0.1:4173` | Running Studio preview URL |
 | `GLINT_CDP_URL` | `http://127.0.0.1:9222` | Chrome DevTools for Copilot |
+| `GLINT_PYTHON` | auto (`python`/`python3`) | Python 3 interpreter for Bridge tools |
 
 ## Tools
 
