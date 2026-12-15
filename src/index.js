@@ -9,7 +9,11 @@
  *   GLINT_CAPTURE_ROOT - path to Glint-Capture package (for init/capture shell)
  *   GLINT_WEB_ROOT - path to Glint-Web (for headless export)
  *   GLINT_WEB_BASE - running Web preview URL (default http://127.0.0.1:4173)
- *   GLINT_CDP_URL - Chrome DevTools URL for Copilot boards (default http://127.0.0.1:9222)
+ *   GLINT_COPILOT_PORT - local Copilot WS bridge base port (default 9233; tries base..base+7; 0 = ephemeral)
+ *   GLINT_COPILOT_ORIGINS - extra comma-separated allowed WebSocket origins
+ *   GLINT_COPILOT_TIMEOUT_MS - dispatch/boardPass request timeout (default 180000)
+ *   GLINT_COPILOT_STATE_TIMEOUT_MS - getState/getEditorState request timeout (default 15000)
+ *   GLINT_CDP_URL - Chrome DevTools URL for the Copilot CDP fallback (default http://127.0.0.1:9222)
  *   GLINT_PYTHON - Python 3 interpreter for Bridge tools (default: auto-detect python/python3)
  */
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -19,12 +23,24 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_CDP,
-  TIP_CDP,
-  TIP_PAIR,
   connectCdp,
   listBoardsFromBrowser,
-  withBoard,
+  runCdpMethod,
+  withCdpBoard,
 } from './editorBoard.js';
+import {
+  TIP_AMBIGUOUS_BOARD,
+  TIP_BOARD_NOT_FOUND,
+  cleanTabId,
+  isTargetable,
+  normalizeTabId,
+  resolveTarget,
+} from './boardTarget.js';
+import {
+  copilotPortConfig,
+  copilotWsUrl,
+  startCopilotBridge,
+} from './copilotBridge.js';
 import { runCaptureCommand } from './capture.js';
 import { resolvePython } from './python.js';
 import {
@@ -44,6 +60,305 @@ const CAPTURE_ROOT = process.env.GLINT_CAPTURE_ROOT || path.join(ORG_ROOT, 'Glin
 const WEB_ROOT = process.env.GLINT_WEB_ROOT || path.join(ORG_ROOT, 'Glint-Web');
 const BRIDGE_ROOT = process.env.GLINT_BRIDGE_ROOT || path.join(ORG_ROOT, 'Glint-Bridge');
 const WEB_BASE = process.env.GLINT_WEB_BASE || 'http://127.0.0.1:4173';
+
+// ---------------------------------------------------------------------------
+// Copilot bridge (Mode 3): local WS bridge first, Chrome CDP fallback.
+// Bridge failures are non-fatal - CDP fallback still works. Never log to stdout.
+// ---------------------------------------------------------------------------
+
+const COPILOT_PORT_CONFIG = copilotPortConfig(process.env);
+
+function logStderr(line) {
+  try {
+    process.stderr.write(`[glint-mcp] ${line}\n`);
+  } catch {
+    /* stderr closed */
+  }
+}
+
+let copilotBridge = null;
+try {
+  copilotBridge = await startCopilotBridge({ env: process.env, log: logStderr });
+} catch (err) {
+  logStderr(`copilot bridge unavailable: ${err?.message || err}`);
+}
+
+function bridgeInfo() {
+  if (copilotBridge?.info) return copilotBridge.info;
+  return {
+    url: copilotWsUrl(COPILOT_PORT_CONFIG.basePort),
+    port: null,
+    basePort: COPILOT_PORT_CONFIG.basePort,
+    range: COPILOT_PORT_CONFIG.range,
+    running: false,
+  };
+}
+
+function openReadyTip(info = bridgeInfo()) {
+  const link = info.running
+    ? `the running Glint MCP bridge at ${info.url}`
+    : `the Glint MCP bridge at ${info.url} (bridge failed to start; restart the MCP server and check stderr)`;
+  return `Open Glint Studio, click Allow agent, and keep that tab open. The tab connects automatically to ${link}. Optional fallback: start Chrome with --remote-debugging-port=9222 (or pass cdpUrl) and open Studio.`;
+}
+
+const TRANSPORT_ERRORS = new Set([
+  'timeout',
+  'board_disconnected',
+  'bridge_stopped',
+  'send_failed',
+  'bad_method',
+  'bad_response',
+  'page_error',
+  'page_unavailable',
+  'bridge_missing',
+  'bridge_unavailable',
+]);
+
+const PAGE_ERROR_TIPS = {
+  paused: 'Allow agent is paused. Ask the user to resume it in Glint Studio, then retry.',
+  session_disabled:
+    'Allow agent is off in that tab. Ask the user to click Allow agent again, then retry.',
+};
+
+function transportTip(error) {
+  switch (error) {
+    case 'timeout':
+      return 'The Studio tab did not answer in time. Ask the user to keep the Glint Studio tab open and in front, then retry.';
+    case 'board_disconnected':
+      return 'The Glint Studio tab disconnected (Allow agent turned off, tab closed, or page reloaded). Ask the user to keep Studio open with Allow agent on, then retry.';
+    case 'bridge_stopped':
+      return 'The Glint MCP bridge stopped before the tab answered. Restart the MCP server, then retry.';
+    case 'send_failed':
+      return 'The command could not be delivered to the Studio tab. Ask the user to keep the tab open with Allow agent on, then retry.';
+    default:
+      return 'The Glint Studio tab did not return a valid result. Ask the user to reload Studio with Allow agent on, then retry.';
+  }
+}
+
+function targetSummary(board, reason) {
+  return {
+    tabId: board.tabId,
+    title: board.title || '',
+    reason,
+    transport: board.transport,
+    paused: !!board.paused,
+    focused: !!board.focused,
+    visible: !!board.visible,
+  };
+}
+
+/** Add tabId/target (and actionable tips) to a page result or bridge/page failure. */
+function finalizeEditorResult(pageResult, board, reason) {
+  const target = targetSummary(board, reason);
+  const raw =
+    pageResult && typeof pageResult === 'object' && !Array.isArray(pageResult) ? pageResult : null;
+  if (!raw) {
+    return {
+      ok: false,
+      error: 'bad_response',
+      tabId: board.tabId,
+      target,
+      tip: transportTip('bad_response'),
+    };
+  }
+  if (raw.ok) {
+    return { ok: true, tabId: board.tabId, target, ...raw };
+  }
+  if (TRANSPORT_ERRORS.has(raw.error)) {
+    return {
+      ...raw,
+      ok: false,
+      tabId: board.tabId,
+      target,
+      ...(raw.tip ? {} : { tip: transportTip(raw.error) }),
+    };
+  }
+  return {
+    ...raw,
+    ok: false,
+    tabId: board.tabId,
+    target,
+    ...(raw.tip || !PAGE_ERROR_TIPS[raw.error] ? {} : { tip: PAGE_ERROR_TIPS[raw.error] }),
+  };
+}
+
+/** Auto-target failures before any page is reached. */
+function targetFailureResult(resolution, { transport, info = bridgeInfo() }) {
+  if (resolution.error === 'ambiguous_board') {
+    return {
+      ok: false,
+      error: 'ambiguous_board',
+      candidates: resolution.candidates,
+      boards: resolution.boards,
+      tip: resolution.tip || TIP_AMBIGUOUS_BOARD,
+      transport,
+    };
+  }
+  if (resolution.error === 'board_not_found') {
+    const boards = resolution.boards || [];
+    return {
+      ok: false,
+      error: 'board_not_found',
+      tabId: resolution.tabId,
+      boards,
+      tip: boards.length
+        ? resolution.tip || TIP_BOARD_NOT_FOUND
+        : `${openReadyTip(info)} No connected tab matches that tabId; omit tabId to auto-target.`,
+      transport,
+    };
+  }
+  return {
+    ok: false,
+    error: 'no_board',
+    boards: [],
+    tip: openReadyTip(info),
+    transport,
+  };
+}
+
+function editorToolResult(result) {
+  return {
+    content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+    isError: !result?.ok,
+  };
+}
+
+async function runEditorTool(fn) {
+  try {
+    return editorToolResult(await fn());
+  } catch (err) {
+    return editorToolResult({
+      ok: false,
+      error: 'internal_error',
+      detail: String(err?.message || err),
+    });
+  }
+}
+
+async function tryListCdpBoards(cdpUrl) {
+  let browser;
+  try {
+    browser = await connectCdp(cdpUrl || DEFAULT_CDP);
+  } catch {
+    return [];
+  }
+  try {
+    return await listBoardsFromBrowser(browser);
+  } catch {
+    return [];
+  } finally {
+    await browser.close().catch(() => {});
+  }
+}
+
+/** List WS boards if any, else CDP fallback; always ok:true. */
+async function listEditorBoards({ tabId, cdpUrl } = {}) {
+  const info = bridgeInfo();
+  let wsBoards = [];
+  try {
+    wsBoards = copilotBridge ? copilotBridge.listBoards() : [];
+  } catch {
+    wsBoards = [];
+  }
+
+  let transport = 'none';
+  let boards = [];
+  if (wsBoards.length > 0) {
+    transport = 'ws';
+    boards = wsBoards;
+  } else {
+    const cdpBoards = await tryListCdpBoards(cdpUrl);
+    if (cdpBoards.length > 0) {
+      transport = 'cdp';
+      boards = cdpBoards;
+    }
+  }
+
+  const resolution = resolveTarget(boards, { tabId: cleanTabId(tabId) || undefined });
+  let target = null;
+  let tip;
+  if (boards.length === 0) {
+    tip = openReadyTip(info);
+  } else if (resolution.ok) {
+    target = {
+      tabId: resolution.board.tabId,
+      title: resolution.board.title || '',
+      reason: resolution.reason,
+    };
+  } else if (resolution.error === 'ambiguous_board') {
+    target = { ambiguous: true, candidates: resolution.candidates };
+    tip = resolution.tip || TIP_AMBIGUOUS_BOARD;
+  } else if (resolution.error === 'board_not_found') {
+    tip = resolution.tip || TIP_BOARD_NOT_FOUND;
+  } else {
+    tip =
+      'Connected Glint tabs have Allow agent off. Ask the user to click Allow agent in the Studio tab they want you to drive.';
+  }
+
+  return {
+    ok: true,
+    transport,
+    bridge: info,
+    boards,
+    target,
+    ...(tip ? { tip } : {}),
+  };
+}
+
+async function runViaWs({ boards, tabId, method, params }) {
+  const info = bridgeInfo();
+  const resolution = resolveTarget(boards, { tabId: cleanTabId(tabId) || undefined });
+  if (!resolution.ok) return targetFailureResult(resolution, { transport: 'ws', info });
+  const { board, reason } = resolution;
+  const pageResult = await copilotBridge.request(board.tabId, method, params);
+  return finalizeEditorResult(pageResult, board, reason);
+}
+
+async function runViaCdp({ tabId, cdpUrl, method, params }) {
+  const info = bridgeInfo();
+  const result = await withCdpBoard(
+    { tabId: cleanTabId(tabId) || undefined, cdpUrl },
+    async (page, board, { resolution }) => {
+      const pageResult = await runCdpMethod(page, method, params);
+      return finalizeEditorResult(pageResult, board, resolution.reason);
+    },
+  );
+
+  // Execution result (success or page/transport failure after targeting).
+  if (result?.ok || result?.target) return result;
+
+  if (result?.error === 'cdp_unavailable') {
+    // CDP is only a fallback: no reachable board -> primary no_board guidance.
+    const resolution = resolveTarget([], { tabId: cleanTabId(tabId) || undefined });
+    return targetFailureResult(resolution, { transport: 'none', info });
+  }
+  if (
+    result?.error === 'no_board' ||
+    result?.error === 'board_not_found' ||
+    result?.error === 'ambiguous_board'
+  ) {
+    const transport = result.transport === 'none' ? 'none' : 'cdp';
+    return targetFailureResult(result, { transport, info });
+  }
+  return result;
+}
+
+/** WS first when any enabled WS tab exists (or an explicit WS tabId matches), else CDP fallback. */
+async function runEditorMethod({ method, params = {}, tabId, cdpUrl } = {}) {
+  let wsBoards = [];
+  try {
+    wsBoards = copilotBridge ? copilotBridge.listBoards() : [];
+  } catch {
+    wsBoards = [];
+  }
+  const wanted = normalizeTabId(tabId);
+  const explicitWs =
+    !!wanted && wsBoards.some((board) => normalizeTabId(board.tabId) === wanted);
+  if (wsBoards.some(isTargetable) || explicitWs) {
+    return runViaWs({ boards: wsBoards, tabId, method, params });
+  }
+  return runViaCdp({ tabId, cdpUrl, method, params });
+}
 
 /** Bridge agent steps must use -m (relative imports). No API key. */
 async function runBridgeAgent(stepArgs, serial) {
@@ -477,133 +792,80 @@ server.tool(
 
 server.tool(
   'glint_editor_list_boards',
-  'List open Glint Web Copilot boards (Allow agent on). Requires Chrome CDP. Guide the user: open editor → Allow agent → share board code.',
+  'List open Glint Studio tabs with Allow agent on, ranked by auto-target order (focused+visible → visible/focused → most recent activity), plus the resolved target. Tabs connect automatically to this MCP server\'s local WebSocket bridge - no board code and no Chrome flags needed; Chrome CDP is only a fallback when no bridge tab is connected. Call this first. If target.ambiguous is true, ask the user which tab to drive (or pass a candidate tabId); never guess or open a second editor tab.',
   {
-    cdpUrl: z.string().optional().describe(`Chrome DevTools URL (default ${DEFAULT_CDP})`),
+    tabId: z.string().optional().describe('Optional internal tab id from a previous list; omit to auto-target the focused/visible/most-recent tab'),
+    cdpUrl: z.string().optional().describe(`Chrome DevTools URL for the CDP fallback (default ${DEFAULT_CDP})`),
   },
-  async ({ cdpUrl }) => {
-    let browser;
+  async ({ tabId, cdpUrl }) => {
     try {
-      browser = await connectCdp(cdpUrl || DEFAULT_CDP);
+      return editorToolResult(await listEditorBoards({ tabId, cdpUrl }));
     } catch (err) {
-      return {
-        content: [{
-          type: 'text',
-          text: JSON.stringify({
-            ok: false,
-            error: err.code || 'cdp_unavailable',
-            tip: err.tip || TIP_CDP,
-          }, null, 2),
-        }],
-        isError: true,
-      };
-    }
-    try {
-      const boards = await listBoardsFromBrowser(browser);
-      return {
-        content: [{
-          type: 'text',
-          text: JSON.stringify({
-            ok: true,
-            boards,
-            tip: boards.length ? TIP_PAIR : `${TIP_PAIR} None found yet.`,
-          }, null, 2),
-        }],
-      };
-    } finally {
-      await browser.close().catch(() => {});
+      const info = bridgeInfo();
+      return editorToolResult({
+        ok: true,
+        transport: 'none',
+        bridge: info,
+        boards: [],
+        target: null,
+        tip: openReadyTip(info),
+        detail: String(err?.message || err),
+      });
     }
   },
 );
 
 server.tool(
   'glint_editor_state',
-  'Read live editor state for a Copilot board (frames, scale, angle). Pass the user board code. Do not open a new Glint tab.',
+  'Read live editor state (frames, texts, transforms, active frame, locales) from the Glint Studio tab the user is working in. Auto-targets the focused+visible tab, then visible/focused, then most recent activity - users never type a board code. Pass tabId only to pin a tab returned by glint_editor_list_boards. If the result is ambiguous_board, ask the user which tab; if it is paused or session_disabled, ask the user to resume/re-enable Allow agent. Never open a new editor tab.',
   {
-    pairCode: z.string().describe('4-letter board code from Allow agent'),
-    cdpUrl: z.string().optional(),
+    tabId: z.string().optional().describe('Optional internal tab id from glint_editor_list_boards; omit to auto-target the tab the user is working in'),
+    cdpUrl: z.string().optional().describe(`Chrome DevTools URL for the CDP fallback (default ${DEFAULT_CDP})`),
   },
-  async ({ pairCode, cdpUrl }) => {
-    const result = await withBoard(pairCode, async (page, code) => {
-      const state = await page.evaluate(async (c) => {
-        const g = window.__GLINT_COPILOT__;
-        if (!g?.isThisBoard?.(c)) return { ok: false, error: 'wrong_board' };
-        return g.getEditorState();
-      }, code);
-      return { ok: !!state?.ok, pairCode: code, ...state };
-    }, { cdpUrl: cdpUrl || DEFAULT_CDP });
-
-    return {
-      content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
-      isError: !result.ok,
-    };
-  },
+  async ({ tabId, cdpUrl }) =>
+    runEditorTool(() => runEditorMethod({ method: 'getEditorState', params: {}, tabId, cdpUrl })),
 );
 
 server.tool(
   'glint_editor_dispatch',
-  'Run one canvas op on a live Copilot board (shows agent cursor). Ops: selectFrame, selectDevice, setDeviceScale, setDeviceAngle, setDeviceMode, setDeviceOrbit, setScreenshot, matchDeviceTransform, remapColors, setBackground, setDeviceBezel, setScreenshotStyle, setText, addText, setLocale, setLocaleText, addGraphic, addShape, clearDecorations, extractTheme, startBlank, getEditorState. Translate captions: getEditorState (frames[].texts[] has textIndex/text/i18n) → translate each → setLocaleText { items: [{ locale, frameIndex, textIndex, text }] } → setLocale { locale } to preview. Target languages: state.locales (project) — any id from state.availableLocales works.',
+  'Run one canvas op on the Glint Studio tab the user is working in (auto-targeted; no board code; moves the agent cursor). Ops: selectFrame, selectDevice, setDeviceScale, setDeviceAngle, setDeviceMode, setDeviceOrbit, setScreenshot, matchDeviceTransform, remapColors, setBackground, setDeviceBezel, setScreenshotStyle, setText, addText, setLocale, setLocaleText, addGraphic, addShape, clearDecorations, extractTheme, startBlank, getEditorState. Translate captions: getEditorState (frames[].texts[] has textIndex/text/i18n) → translate each → setLocaleText { items: [{ locale, frameIndex, textIndex, text }] } → setLocale { locale } to preview. Target languages: state.locales (project) — any id from state.availableLocales works. If the target is ambiguous, ask the user or pass tabId; if the tab is paused, ask the user to Resume in Studio. Never open a new editor tab.',
   {
-    pairCode: z.string(),
+    tabId: z.string().optional().describe('Optional internal tab id from glint_editor_list_boards; omit to auto-target the tab the user is working in'),
     op: z.enum(EDITOR_OPS),
     args: z.record(z.any()).optional().describe('Op args, e.g. { frameIndex: 0, pct: 90 }'),
-    present: z.boolean().optional().default(true),
-    paceMs: z.number().optional(),
-    cdpUrl: z.string().optional(),
+    present: z.boolean().optional().default(true).describe('Move the agent cursor / UI telepresence (default true)'),
+    paceMs: z.number().optional().describe('Delay between presented steps in ms'),
+    cdpUrl: z.string().optional().describe(`Chrome DevTools URL for the CDP fallback (default ${DEFAULT_CDP})`),
   },
-  async ({ pairCode, op, args, present, paceMs, cdpUrl }) => {
-    const result = await withBoard(pairCode, async (page, code) => {
-      return page.evaluate(async ({ c, opName, opArgs, presentFlag, pace }) => {
-        const g = window.__GLINT_COPILOT__;
-        if (!g?.isThisBoard?.(c)) return { ok: false, error: 'wrong_board', pairCode: g?.pairCode };
-        return g.dispatch(opName, opArgs || {}, {
-          pairCode: c,
-          present: presentFlag !== false,
-          paceMs: pace,
-        });
-      }, {
-        c: code,
-        opName: op,
-        opArgs: args || {},
-        presentFlag: present,
-        pace: paceMs,
-      });
-    }, { cdpUrl: cdpUrl || DEFAULT_CDP });
-
-    return {
-      content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
-      isError: !result.ok,
-    };
-  },
+  async ({ tabId, op, args, present, paceMs, cdpUrl }) =>
+    runEditorTool(() =>
+      runEditorMethod({
+        method: 'dispatch',
+        params: { op, args: args ?? {}, present: present ?? true, paceMs },
+        tabId,
+        cdpUrl,
+      }),
+    ),
 );
 
 server.tool(
   'glint_editor_board_pass',
-  'Copilot board pass: walk every frame left→right with the agent cursor, copying scale/angle from the source frame (shared knowledge across screenshots).',
+  'Copilot board pass on the auto-targeted Studio tab: walk every frame left→right with the agent cursor, copying scale/angle from the source frame (shared knowledge across screenshots). No board code; auto-targets focused → visible → most recent activity. If the target is ambiguous, ask the user or pass tabId. Never open a new editor tab.',
   {
-    pairCode: z.string(),
+    tabId: z.string().optional().describe('Optional internal tab id from glint_editor_list_boards; omit to auto-target the tab the user is working in'),
     sourceIndex: z.number().int().optional().describe('Source frame index (default: active or 0)'),
     paceMs: z.number().optional().default(420),
-    cdpUrl: z.string().optional(),
+    cdpUrl: z.string().optional().describe(`Chrome DevTools URL for the CDP fallback (default ${DEFAULT_CDP})`),
   },
-  async ({ pairCode, sourceIndex, paceMs, cdpUrl }) => {
-    const result = await withBoard(pairCode, async (page, code) => {
-      return page.evaluate(async ({ c, src, pace }) => {
-        const g = window.__GLINT_COPILOT__;
-        if (!g?.isThisBoard?.(c)) return { ok: false, error: 'wrong_board', pairCode: g?.pairCode };
-        return g.boardPass({
-          pairCode: c,
-          sourceIndex: src,
-          paceMs: pace,
-        });
-      }, { c: code, src: sourceIndex, pace: paceMs });
-    }, { cdpUrl: cdpUrl || DEFAULT_CDP });
-
-    return {
-      content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
-      isError: !result.ok,
-    };
-  },
+  async ({ tabId, sourceIndex, paceMs, cdpUrl }) =>
+    runEditorTool(() =>
+      runEditorMethod({
+        method: 'boardPass',
+        params: { sourceIndex, paceMs },
+        tabId,
+        cdpUrl,
+      }),
+    ),
 );
 
 server.tool(
@@ -619,7 +881,7 @@ server.tool(
         androidDevice: 'Prefer glint_bridge_pass(package, count:5) one-shot (true-color, session.json). Or step tools: launch → screenshot/hierarchy/tap/scroll. Headless CI: glint_bridge_crawl.',
         specifyScreens: 'Write rules directly in test/glint_screenshots_test.dart, skip discover',
         noScreensSpecified: 'Run glint_discover --write to auto-find best marketing screens',
-        copilot: 'User opens Glint Web → Allow agent → share board code → glint_editor_* tools (Chrome CDP). Never open a second editor tab.',
+        copilot: `User opens Glint Web Studio → clicks Allow agent → the Studio tab connects automatically to the MCP local WebSocket bridge (${bridgeInfo().url}). Call glint_editor_list_boards, then glint_editor_state / glint_editor_dispatch / glint_editor_board_pass. No board code and no Chrome flags needed: auto-target picks focused → visible → most recent; if ambiguous_board, ask the user or pass tabId. Paused tabs return error paused; Close disconnects the tab. Chrome CDP is an optional fallback when no bridge tab is connected.`,
       },
       goldenPath: path.join(ORG_ROOT, 'Glint-Docs/guides/golden-path.md'),
       smoke: path.join(ORG_ROOT, 'Glint-Docs/guides/smoke-checklist.md'),
@@ -628,14 +890,42 @@ server.tool(
       bridgeRoot: BRIDGE_ROOT,
       webBase: WEB_BASE,
       cdpUrl: DEFAULT_CDP,
+      copilotBridge: bridgeInfo(),
       tools: TOOL_NAMES,
-      agentNote: 'Agent is the intelligence: drive Bridge step tools yourself (no API key). Mode 2: glint_export / glint_render. Mode 3 Copilot: glint_editor_* via CDP on the user board code.',
-      tipCdp: TIP_CDP,
-      tipPair: TIP_PAIR,
+      agentNote: 'Agent is the intelligence: drive Bridge step tools yourself (no API key). Mode 2: glint_export / glint_render. Mode 3 Copilot: glint_editor_* auto-targets the user\'s connected Studio tab over the MCP local WebSocket bridge (no board code, no Chrome flags); never open a second editor tab; ask the user when the target is ambiguous.',
+      tipCopilot: openReadyTip(),
     };
     return { content: [{ type: 'text', text: JSON.stringify(info, null, 2) }] };
   },
 );
 
+// ---------------------------------------------------------------------------
+// Lifecycle: the bridge unrefs its server/sockets, and stops on transport
+// close / SIGINT / SIGTERM so the stdio MCP process exits cleanly.
+// ---------------------------------------------------------------------------
+
+let shuttingDown = false;
+async function stopCopilotBridge() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  try {
+    await copilotBridge?.stop?.();
+  } catch (err) {
+    logStderr(`copilot bridge stop failed: ${err?.message || err}`);
+  }
+}
+
 const transport = new StdioServerTransport();
+transport.onclose = () => {
+  void stopCopilotBridge();
+};
+process.stdin.once('end', () => {
+  void stopCopilotBridge();
+});
+process.once('SIGINT', () => {
+  stopCopilotBridge().finally(() => process.exit(0));
+});
+process.once('SIGTERM', () => {
+  stopCopilotBridge().finally(() => process.exit(0));
+});
 await server.connect(transport);
