@@ -10,12 +10,11 @@
  *   GLINT_WEB_ROOT - path to Glint-Web (for headless export)
  *   GLINT_WEB_BASE - running Web preview URL (default http://127.0.0.1:4173)
  *   GLINT_CDP_URL - Chrome DevTools URL for Copilot boards (default http://127.0.0.1:9222)
+ *   GLINT_PYTHON - Python 3 interpreter for Bridge tools (default: auto-detect python/python3)
  */
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { spawn } from 'node:child_process';
-import { access, readFile, readdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -26,6 +25,18 @@ import {
   listBoardsFromBrowser,
   withBoard,
 } from './editorBoard.js';
+import { runCaptureCommand } from './capture.js';
+import { resolvePython } from './python.js';
+import {
+  EXPORT_TIMEOUT_MS,
+  RENDER_TIMEOUT_MS,
+  buildExportInvocation,
+  buildRenderInvocation,
+  parseTrailingJson,
+} from './render.js';
+import { buildBridgeAgentArgs, run, runCli } from './run.js';
+import { validateSessionDir } from './session.js';
+import { EDITOR_OPS, TOOL_NAMES } from './tools.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ORG_ROOT = path.resolve(__dirname, '../..');
@@ -34,89 +45,15 @@ const WEB_ROOT = process.env.GLINT_WEB_ROOT || path.join(ORG_ROOT, 'Glint-Web');
 const BRIDGE_ROOT = process.env.GLINT_BRIDGE_ROOT || path.join(ORG_ROOT, 'Glint-Bridge');
 const WEB_BASE = process.env.GLINT_WEB_BASE || 'http://127.0.0.1:4173';
 
-function run(cmd, args, opts = {}) {
-  const timeout = opts.timeout || 120_000; // 2 minutes default
-  return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, {
-      cwd: opts.cwd,
-      env: { ...process.env, ...opts.env },
-      shell: false,
-    });
-    let stdout = '';
-    let stderr = '';
-    child.stdout?.on('data', (d) => { stdout += d.toString(); });
-    child.stderr?.on('data', (d) => { stderr += d.toString(); });
-    child.on('error', reject);
-    const timer = setTimeout(() => {
-      child.kill('SIGTERM');
-      reject(new Error(`Process timed out after ${timeout}ms: ${cmd} ${args.join(' ')}`));
-    }, timeout);
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      resolve({ code, stdout, stderr });
-    });
-  });
-}
-
 /** Bridge agent steps must use -m (relative imports). No API key. */
-function runBridgeAgent(stepArgs, serial) {
-  const args = [
-    '-m',
-    'bridge.agent',
-    ...(serial ? ['--serial', serial] : []),
-    ...stepArgs,
-  ];
-  return run('python3', args, { cwd: BRIDGE_ROOT });
-}
-
-async function validateSessionDir(sessionDir) {
-  const abs = path.resolve(sessionDir);
-  const sessionPath = path.join(abs, 'session.json');
-  await access(sessionPath);
-  const raw = await readFile(sessionPath, 'utf8');
-  const session = JSON.parse(raw);
-  const errors = [];
-  if (!session.version && !session.screens && !session.screenshots) {
-    errors.push('missing version/screens');
+async function runBridgeAgent(stepArgs, serial) {
+  try {
+    const python = await resolvePython();
+    return await runCli(python.command, buildBridgeAgentArgs(stepArgs, serial), { cwd: BRIDGE_ROOT });
+  } catch (err) {
+    // Surface Python resolution/spawn failures as tool text (isError: true).
+    return { code: 1, stdout: '', stderr: String(err?.message || err) };
   }
-  const screens = session.screens || session.screenshots || [];
-  let resolved = 0;
-  for (const s of screens) {
-    const rel = typeof s === 'string' ? s : (s.path || s.file || s.filename);
-    if (!rel || String(rel).startsWith('data:')) {
-      resolved += 1;
-      continue;
-    }
-    const candidates = [
-      path.join(abs, rel),
-      path.join(abs, path.basename(rel)),
-    ];
-    let ok = false;
-    for (const c of candidates) {
-      try {
-        await access(c);
-        ok = true;
-        break;
-      } catch { /* */ }
-    }
-    if (ok) resolved += 1;
-    else errors.push(`missing file: ${rel}`);
-  }
-  if (!screens.length) {
-    const pngs = (await readdir(abs)).filter((f) => /\.png$/i.test(f));
-    if (!pngs.length) errors.push('no screens and no PNGs in folder');
-    else resolved = pngs.length;
-  }
-  return {
-    ok: errors.length === 0,
-    dir: abs,
-    app: session.app || null,
-    store: session.store || null,
-    screenCount: screens.length || resolved,
-    resolved,
-    errors,
-    sessionKeys: Object.keys(session),
-  };
 }
 
 const server = new McpServer({
@@ -154,26 +91,23 @@ server.tool(
   },
   async ({ appDir }) => {
     const cwd = path.resolve(appDir);
-    const result = await run('glint', ['init'], { cwd });
-    if (result.code !== 0) {
-      // try dart run from Capture package
-      const alt = await run('dart', ['run', path.join(CAPTURE_ROOT, 'bin/glint.dart'), 'init'], { cwd });
-      return {
-        content: [{
-          type: 'text',
-          text: JSON.stringify({
-            ok: alt.code === 0,
-            via: 'dart run',
-            stdout: alt.stdout,
-            stderr: alt.stderr,
-            tip: 'Activate CLI: dart pub global activate --source git https://github.com/GlintShot/Glint-Capture.git',
-          }, null, 2),
-        }],
-        isError: alt.code !== 0,
-      };
-    }
+    const { result, via, attempts } = await runCaptureCommand(['init'], { cwd, captureRoot: CAPTURE_ROOT });
+    const ok = result.code === 0;
     return {
-      content: [{ type: 'text', text: JSON.stringify({ ok: true, stdout: result.stdout, stderr: result.stderr }, null, 2) }],
+      content: [{
+        type: 'text',
+        text: JSON.stringify({
+          ok,
+          via,
+          stdout: result.stdout,
+          stderr: result.stderr,
+          ...(via === 'glint' ? {} : {
+            tip: 'Activate CLI: dart pub global activate --source git https://github.com/GlintShot/Glint-Capture.git',
+          }),
+          ...(ok ? {} : { attempts }),
+        }, null, 2),
+      }],
+      isError: !ok,
     };
   },
 );
@@ -188,22 +122,22 @@ server.tool(
   async ({ appDir, auto }) => {
     const cwd = path.resolve(appDir);
     const captureArgs = auto ? ['capture', '--auto'] : ['capture'];
-    let result = await run('glint', captureArgs, { cwd });
-    if (result.code !== 0) {
-      result = await run('dart', ['run', path.join(CAPTURE_ROOT, 'bin/glint.dart'), ...captureArgs], { cwd });
-    }
+    const { result, via, attempts } = await runCaptureCommand(captureArgs, { cwd, captureRoot: CAPTURE_ROOT });
+    const ok = result.code === 0;
     return {
       content: [{
         type: 'text',
         text: JSON.stringify({
-          ok: result.code === 0,
+          ok,
           auto,
+          via,
           stdout: result.stdout.slice(-4000),
           stderr: result.stderr.slice(-4000),
           next: 'Import glint_screenshots/ into Glint Web, or call glint_export',
+          ...(ok ? {} : { attempts }),
         }, null, 2),
       }],
-      isError: result.code !== 0,
+      isError: !ok,
     };
   },
 );
@@ -223,21 +157,21 @@ server.tool(
       ...(write ? ['--write'] : []),
       '--max', String(maxScreens),
     ];
-    let result = await run('glint', args, { cwd });
-    if (result.code !== 0) {
-      result = await run('dart', ['run', path.join(CAPTURE_ROOT, 'bin/glint.dart'), ...args], { cwd });
-    }
+    const { result, via, attempts } = await runCaptureCommand(args, { cwd, captureRoot: CAPTURE_ROOT });
+    const ok = result.code === 0;
     return {
       content: [{
         type: 'text',
         text: JSON.stringify({
-          ok: result.code === 0,
+          ok,
+          via,
           stdout: result.stdout.slice(-5000),
           stderr: result.stderr.slice(-2000),
-          next: result.code === 0 ? 'Review test/glint_screenshots_test.dart then glint_capture' : undefined,
+          next: ok ? 'Review test/glint_screenshots_test.dart then glint_capture' : undefined,
+          ...(ok ? {} : { attempts }),
         }, null, 2),
       }],
-      isError: result.code !== 0,
+      isError: !ok,
     };
   },
 );
@@ -259,8 +193,27 @@ server.tool(
       '--max-screens', String(maxScreens),
       ...(ai ? ['--ai'] : ['--no-ai']),
     ];
-    const result = await run('python3', args, { cwd: BRIDGE_ROOT, timeout: 300_000 });
     const outDir = path.join(BRIDGE_ROOT, 'output');
+    let python;
+    try {
+      ({ command: python } = await resolvePython());
+    } catch (err) {
+      return {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            ok: false,
+            mode: isWeb ? 'web' : 'android',
+            ai,
+            error: 'python_unavailable',
+            message: String(err?.message || err),
+            next: 'Install Python 3 or set GLINT_PYTHON to the interpreter path, then retry.',
+          }, null, 2),
+        }],
+        isError: true,
+      };
+    }
+    const result = await runCli(python, args, { cwd: BRIDGE_ROOT, timeout: 300_000 });
     return {
       content: [{
         type: 'text',
@@ -419,23 +372,33 @@ server.tool(
     const tmpDir = path.join(WEB_ROOT, '.glint-render');
     await md(tmpDir, { recursive: true });
     const designPath = path.join(tmpDir, `design-${Date.now()}.json`);
-    await wf(designPath, JSON.stringify(design, null, 2));
-    const args = [
-      path.join(WEB_ROOT, 'scripts/render.mjs'),
-      '--design', designPath,
-      '--screenshots', path.resolve(design.screenshots?.[0] ? path.dirname(design.screenshots[0]) : '.'),
-      '--out', path.resolve(out),
-      '--json',
-    ];
-    const result = await run('node', args, { cwd: WEB_ROOT, timeout: 60_000 });
-    let meta = {};
-    try { meta = JSON.parse(result.stdout.split('\n').filter(l => l.startsWith('{')).join('')); } catch {}
+    const invocation = buildRenderInvocation({ design, designPath, out, webRoot: WEB_ROOT });
+    await wf(designPath, JSON.stringify(invocation.design, null, 2));
+    let result;
+    try {
+      result = await run('node', invocation.args, { cwd: WEB_ROOT, timeout: RENDER_TIMEOUT_MS });
+    } catch (err) {
+      return {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            ok: false,
+            out: invocation.outPath,
+            template: design.template,
+            error: String(err?.message || err),
+            tip: 'cd Glint-Web && npm install (needs @napi-rs/canvas). No browser needed.',
+          }, null, 2),
+        }],
+        isError: true,
+      };
+    }
+    const meta = parseTrailingJson(result.stdout) || {};
     return {
       content: [{
         type: 'text',
         text: JSON.stringify({
           ok: result.code === 0,
-          out: path.resolve(out),
+          out: invocation.outPath,
           template: design.template,
           slideCount: meta.count || 0,
           canvas: meta.canvas || null,
@@ -464,24 +427,42 @@ server.tool(
     base: z.string().optional(),
   },
   async ({ sessionDir, template, out, layout, locale, app, base }) => {
-    const script = path.join(WEB_ROOT, 'scripts/headless-export.mjs');
-    const args = [
-      script,
-      '--session', path.resolve(sessionDir),
-      '--template', template,
-      '--out', path.resolve(out),
-      '--layout', layout,
-      '--locale', locale,
-      '--app', app,
-      '--base', base || WEB_BASE,
-      '--json',
-    ];
-    const result = await run('node', args, { cwd: WEB_ROOT });
+    const invocation = buildExportInvocation({
+      sessionDir,
+      template,
+      out,
+      layout,
+      locale,
+      app,
+      base: base || WEB_BASE,
+      webRoot: WEB_ROOT,
+    });
+    let result;
+    try {
+      result = await run('node', invocation.args, { cwd: WEB_ROOT, timeout: EXPORT_TIMEOUT_MS });
+    } catch (err) {
+      return {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            ok: false,
+            out: invocation.outPath,
+            error: String(err?.message || err),
+            tip: 'Start Web: cd Glint-Web && npm run build && npm run preview - then retry. Install: npx playwright install chromium',
+          }, null, 2),
+        }],
+        isError: true,
+      };
+    }
+    const meta = parseTrailingJson(result.stdout) || {};
     return {
       content: [{
         type: 'text',
         text: JSON.stringify({
           ok: result.code === 0,
+          out: invocation.outPath,
+          count: meta.count ?? null,
+          template: meta.templateId || template,
           stdout: result.stdout,
           stderr: result.stderr,
           tip: result.code !== 0
@@ -493,31 +474,6 @@ server.tool(
     };
   },
 );
-
-const EDITOR_OPS = [
-  'getEditorState',
-  'selectFrame',
-  'selectDevice',
-  'setDeviceScale',
-  'setDeviceAngle',
-  'setDeviceMode',
-  'setDeviceOrbit',
-  'setScreenshot',
-  'matchDeviceTransform',
-  'remapColors',
-  'setBackground',
-  'setDeviceBezel',
-  'setScreenshotStyle',
-  'setText',
-  'addText',
-  'setLocale',
-  'setLocaleText',
-  'addGraphic',
-  'addShape',
-  'clearDecorations',
-  'extractTheme',
-  'startBlank',
-];
 
 server.tool(
   'glint_editor_list_boards',
@@ -672,14 +628,7 @@ server.tool(
       bridgeRoot: BRIDGE_ROOT,
       webBase: WEB_BASE,
       cdpUrl: DEFAULT_CDP,
-      tools: [
-        'glint_init', 'glint_discover', 'glint_capture',
-        'glint_bridge_crawl', 'glint_bridge_pass', 'glint_bridge_launch', 'glint_bridge_screenshot',
-        'glint_bridge_hierarchy', 'glint_bridge_tap', 'glint_bridge_scroll', 'glint_bridge_back',
-        'glint_render', 'glint_validate_session', 'glint_export',
-        'glint_editor_list_boards', 'glint_editor_state', 'glint_editor_dispatch', 'glint_editor_board_pass',
-        'glint_ecosystem_info',
-      ],
+      tools: TOOL_NAMES,
       agentNote: 'Agent is the intelligence: drive Bridge step tools yourself (no API key). Mode 2: glint_export / glint_render. Mode 3 Copilot: glint_editor_* via CDP on the user board code.',
       tipCdp: TIP_CDP,
       tipPair: TIP_PAIR,

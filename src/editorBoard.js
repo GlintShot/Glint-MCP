@@ -12,6 +12,54 @@ const TIP_CDP =
 const TIP_PAIR =
   'In Glint Web click Allow agent, copy the 4-letter board code, pass it as pairCode. Do not open a new editor tab.';
 
+/** Board codes are 4 uppercase characters; agents may pass lowercase/whitespace. */
+export function normalizePairCode(pairCode) {
+  return String(pairCode || '').trim().toUpperCase();
+}
+
+/** Glint Web prefixes the tab title with `[Glint CODE]` while Allow agent is on. */
+export function titleHasBoardCode(title, pairCode) {
+  const code = normalizePairCode(pairCode);
+  if (!code) return false;
+  return String(title || '').includes(`[Glint ${code}]`);
+}
+
+export function shouldReplaceBoard(prev, row) {
+  return !prev || (!!row.focused && !prev.focused) || (row.updatedAt || 0) > (prev.updatedAt || 0);
+}
+
+export function sortBoards(boards) {
+  return [...boards].sort((a, b) => {
+    if (a.focused !== b.focused) return a.focused ? -1 : 1;
+    return (b.updatedAt || 0) - (a.updatedAt || 0);
+  });
+}
+
+/**
+ * Merge registry rows and live bridges from all open Glint tabs:
+ * registry rows win by focused/updatedAt; a live bridge row always overlays.
+ */
+export function mergeBoards(rows = [], liveRows = []) {
+  const seen = new Map();
+
+  for (const row of rows || []) {
+    if (!row?.pairCode) continue;
+    const key = normalizePairCode(row.pairCode);
+    if (!key) continue;
+    const prev = seen.get(key);
+    if (shouldReplaceBoard(prev, row)) seen.set(key, { ...row, pairCode: key });
+  }
+
+  for (const live of liveRows || []) {
+    if (!live?.pairCode) continue;
+    const key = normalizePairCode(live.pairCode);
+    if (!key) continue;
+    seen.set(key, { ...(seen.get(key) || {}), ...live, pairCode: key });
+  }
+
+  return sortBoards([...seen.values()]);
+}
+
 export async function connectCdp(cdpUrl = DEFAULT_CDP) {
   try {
     return await chromium.connectOverCDP(cdpUrl);
@@ -29,14 +77,14 @@ export async function listPages(browser) {
 
 /** Find the tab that owns this board code. */
 export async function findBoardPage(browser, pairCode) {
-  const code = String(pairCode || '').trim().toUpperCase();
+  const code = normalizePairCode(pairCode);
   if (!code) return null;
   const pages = await listPages(browser);
 
   for (const p of pages) {
     try {
       const title = await p.title();
-      if (title.includes(`[Glint ${code}]`)) return p;
+      if (titleHasBoardCode(title, code)) return p;
     } catch {
       /* closed */
     }
@@ -57,10 +105,11 @@ export async function findBoardPage(browser, pairCode) {
 /** Collect board registry entries from any open Glint tab. */
 export async function listBoardsFromBrowser(browser) {
   const pages = await listPages(browser);
-  const seen = new Map();
+  const rows = [];
+  const liveRows = [];
 
   for (const p of pages) {
-    const rows = await p
+    const pageRows = await p
       .evaluate(() => {
         const g = window.__GLINT_COPILOT__;
         if (g && typeof g.listBoards === 'function') {
@@ -69,15 +118,7 @@ export async function listBoardsFromBrowser(browser) {
         return [];
       })
       .catch(() => []);
-
-    for (const row of rows || []) {
-      if (!row?.pairCode) continue;
-      const key = String(row.pairCode).toUpperCase();
-      const prev = seen.get(key);
-      if (!prev || (row.focused && !prev.focused) || (row.updatedAt || 0) > (prev.updatedAt || 0)) {
-        seen.set(key, { ...row, pairCode: key });
-      }
-    }
+    if (Array.isArray(pageRows)) rows.push(...pageRows);
 
     // Also surface the live bridge on this page if Allow agent is on
     const live = await p
@@ -94,27 +135,25 @@ export async function listBoardsFromBrowser(browser) {
         };
       })
       .catch(() => null);
-    if (live?.pairCode) {
-      const key = String(live.pairCode).toUpperCase();
-      seen.set(key, { ...(seen.get(key) || {}), ...live, pairCode: key });
-    }
+    if (live?.pairCode) liveRows.push(live);
   }
 
-  return [...seen.values()].sort((a, b) => {
-    if (a.focused !== b.focused) return a.focused ? -1 : 1;
-    return (b.updatedAt || 0) - (a.updatedAt || 0);
-  });
+  return mergeBoards(rows, liveRows);
 }
 
-export async function withBoard(pairCode, fn, { cdpUrl = DEFAULT_CDP } = {}) {
-  const code = String(pairCode || '').trim().toUpperCase();
+export async function withBoard(
+  pairCode,
+  fn,
+  { cdpUrl = DEFAULT_CDP, connect = connectCdp } = {},
+) {
+  const code = normalizePairCode(pairCode);
   if (!code || code.length < 4) {
     return { ok: false, error: 'bad_pair_code', tip: TIP_PAIR };
   }
 
   let browser;
   try {
-    browser = await connectCdp(cdpUrl);
+    browser = await connect(cdpUrl);
   } catch (err) {
     return { ok: false, error: err.code || 'cdp_unavailable', detail: err.message, tip: err.tip || TIP_CDP };
   }
